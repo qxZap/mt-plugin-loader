@@ -154,3 +154,9 @@ these files have always lived. `..` and absolute paths are refused.
 
 `tools\ini_test.cpp` checks all of this without the game in the loop;
 `build.bat` runs it.
+
+## License
+
+MIT (see [LICENSE](LICENSE)). Use it, copy `include/` into your plugin, ship `version.dll` with your mod or pack,
+change it, sell it: anything goes, as long as the license notice stays with the code. Your plugin can use any license
+you like.
