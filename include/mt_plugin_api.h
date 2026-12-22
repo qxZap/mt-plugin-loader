@@ -22,6 +22,9 @@
 #include <wchar.h>
 
 #define MT_API_VERSION 8
+/* The first loader whose keep() really roots. It added no field, so plugins still require only MT_API_VERSION;
+   one that must not hold an unkept asset checks api->version against this (mt::kept). */
+#define MT_KEEP_ROOTS_VERSION 9
 
 /* Offsets the loader detected at runtime (nothing here is hardcoded). */
 typedef struct MtLayout {
@@ -134,7 +137,9 @@ typedef struct MtApi {
     /* ---- v7 ----
        Keep an object for the rest of the session (AddToRoot): for assets a plugin loads and gives to engine
        components, which nothing in the engine references, so a GC would free them while still in use.
-       Returns 1 when done, 0 when the loader could not learn the object flags (then keep the object some other way).
+       Game thread only. Since v9 it is the engine's own AddToRoot (before, it set a bit the GC ignores).
+       Returns 1 when done, 0 when it is not rooted (the engine's function not found after a game update, or a dead
+       object): then do not cache the pointer, load again at each use.
        Since v7 object() also returns 0 for an object the game destroyed but has not collected yet. */
     int (*keep)(uintptr_t obj);
     /* ---- v8 ----

@@ -85,7 +85,7 @@ Build: `build.bat` (MSVC 2022) -> `out\`. Proton: `WINEDLLOVERRIDES="version=n,b
 - The api is a versioned struct of function pointers; fields are only appended,
   so a plugin built against v1 keeps working on later loaders.
 
-## The api (v8)
+## The api (v9)
 
 `include/mt_plugin_api.h` is the whole contract. What a plugin gets:
 
@@ -98,10 +98,10 @@ Build: `build.bat` (MSVC 2022) -> `out\`. Proton: `WINEDLLOVERRIDES="version=n,b
 | **patching** | `patch_bytes(addr, bytes, len)` -- overwrite game code (writable for the write, protection restored, instruction cache flushed) |
 | **ini files** | `ini_set(self, file, section, key, value, force)` -- declare a value in one of the loader's ini files; `ini_get(file, section, key, buf, cap)` -- read the merged value back |
 | names (v6) | `pool_names(fn, ctx)` -- walk every name the engine registered (console variables are registered by name) |
-| keeping (v7) | `keep(obj)` -- keep an object for the session (AddToRoot), for assets a plugin loads and hands to the engine; since v7 `object()` returns 0 for an object the game destroyed but has not collected |
-| closing (v8) | `stopping()` -- 1 once the loader decides the game is closing (the world is gone and none came back); a plugin's own threads end on it. While it is 1 the loader runs no plugin work. Not yet seen firing at a real exit: do not rely on it to save state |
+| keeping (v7) | `keep(obj)` -- keep an object for the session, for assets a plugin loads and hands to the engine (v9: rooted the way the game itself does it, for game 0.7.21); since v7 `object()` returns 0 for an object the game destroyed but has not collected |
+| closing (v8) | `stopping()` -- 1 once the game is closing (its window is gone; on a server, the world is gone and none came back); a plugin's own threads end on it. While it is 1 the loader runs no plugin work. Do not rely on it to save state |
 
-Two things a plugin author needs to know, both learned the hard way:
+Three things a plugin author needs to know, all learned the hard way:
 
 - **The ProcessEvent hook does not see RPCs.** UE dispatches an RPC straight to
   the exec thunk. Blueprint events are visible (`ReceiveSetVehicle` fires on
@@ -114,6 +114,13 @@ Two things a plugin author needs to know, both learned the hard way:
   so two plugins can watch one function. A name whose class is not loaded yet is
   simply not registered (retry). Watchers on one function run in registration
   order, and one that blocks the call also stops the ones after it.
+
+- **Call a function only on an object that is one.** `process_event` with a
+  `SceneComponent` function on something that is only an `ActorComponent` writes
+  past the object's end, often without a crash: broken colours and scenery much
+  later. The loader's log names such a call once
+  (`a plugin calls SceneComponent.SetVisibility on X, which is a Y`), and names
+  the first calls that fault. Check with `is_a` before you call.
 
 ## Ini files: the loader owns them
 
@@ -153,7 +160,8 @@ A file name is a path relative to the game folder (`Binaries\Win64`), where
 these files have always lived. `..` and absolute paths are refused.
 
 `tools\ini_test.cpp` checks all of this without the game in the loop;
-`build.bat` runs it.
+`build.bat` runs it, and `tools\hook_test.cpp`, which does the same for the
+ProcessEvent hook: watchers, blocking, when plugin work runs, and closing.
 
 ## License
 

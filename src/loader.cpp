@@ -18,6 +18,7 @@
 
 #include <thread>
 #include <windows.h>
+#include <psapi.h>
 #include <algorithm>
 #include <cstdarg>
 #include <cstdint>
@@ -33,6 +34,7 @@
 
 #include "../include/mt_plugin_api.h"
 #include "ini_merge.h"
+#include "keep_root.h"
 
 // ---- version.dll forwarding: every export goes to the real system DLL ----
 #define FWD(n) __pragma(comment(linker, "/export:" #n "=C:\\Windows\\System32\\version." #n))
@@ -305,18 +307,20 @@ static int numObjects() { return get<int>(g_numAddr); }
 // once but stays in the table until a GC purges it, up to a minute later. Every plugin's alive check (object(i) == ptr)
 // passed for it, and their calls on it are what the engine tripped over later. So object() hides it. The flag word's
 // place is learnt at start (native classes carry Native and RootSet); -1 = not learnt, nothing hidden.
+// 22 Nov 2026: also hidden, an object a GC found unreachable. It waits for the purge, and a plugin that handed one back
+// to the engine in that window gave it an object about to be freed (the swim montages).
 static int g_itemFlags = -1;
 static volatile uint32_t g_tickIdx;  // FName index of ReceiveTick, learnt with the flags
-constexpr int kGarbage = 1 << 21, kNative = 1 << 25, kRootSet = 1 << 30;  // EInternalObjectFlags, UE 5.5
+constexpr int kGarbage = 1 << 21, kNative = 1 << 25, kUnreachable = 1 << 28, kRootSet = 1 << 30;  // EInternalObjectFlags, UE 5.5
 static uintptr_t itemOf(int i) {
     uintptr_t c = get<uintptr_t>(g_chunks + 8ull * (i / kChunk));
     return c ? c + (uintptr_t)(i % kChunk) * g_stride : 0;
 }
-static uintptr_t object(int i) {
+static uintptr_t object(int i, int hide = kGarbage | kUnreachable) {
     uintptr_t it = itemOf(i);
     if (!it) return 0;
     uintptr_t o = get<uintptr_t>(it);
-    if (o && g_itemFlags >= 0 && (get<int>(it + g_itemFlags) & kGarbage)) return 0;
+    if (o && g_itemFlags >= 0 && (get<int>(it + g_itemFlags) & hide)) return 0;
     return o;
 }
 static std::string objName(uintptr_t o) { return name(get<uint32_t>(o + oName)); }
@@ -350,27 +354,26 @@ static void hexdump(const char* what, uintptr_t p, int n) {
 static bool learnLayout(uintptr_t cargoCls, uintptr_t actorCls, bool verbose) {
     for (int s = 0x28; s <= 0x80 && oSuper < 0; s += 8)
         if (actorCls && get<uintptr_t>(cargoCls + s) == actorCls) oSuper = s;
-    for (int c = 0x28; c <= 0xC0 && oChildProps < 0; c += 8) {
-        uintptr_t f = get<uintptr_t>(cargoCls + c);
-        for (int n = 0x08; n <= 0x48 && f; n += 4)
-            if (cargoField(name(get<uint32_t>(f + n)))) { oChildProps = c; fName = n; break; }
+    // The chain with the most known MTCargo names on it, not the one whose first property is known: 0.7.21 put two new
+    // properties in front (SecuredPalletMesh, LoosePalletMesh) and the loader waited here for good.
+    int best = 0;
+    for (int c = 0x28; c <= 0xC0; c += 8) {
+        uintptr_t first = get<uintptr_t>(cargoCls + c);
+        if (!first) continue;
+        for (int n = 0x08; n <= 0x48; n += 4)
+            for (int x = 0x08; x <= 0x40; x += 8) {
+                int hits = 0, steps = 0;
+                for (uintptr_t f = first; f && steps < 128; f = get<uintptr_t>(f + x), steps++)
+                    if (cargoField(name(get<uint32_t>(f + n)))) hits++;
+                if (hits > best) { best = hits; oChildProps = c; fName = n; fNext = x; }
+            }
     }
     if (oSuper < 0 || oChildProps < 0) {
         if (verbose) hexdump("MTCargo", cargoCls, 0xC8);
         return false;
     }
-    uintptr_t first = get<uintptr_t>(cargoCls + oChildProps);
-    int best = 0;
-    for (int x = 0x08; x <= 0x40; x += 8) {
-        int hits = 0;
-        for (uintptr_t f = first; f && hits < 64; f = get<uintptr_t>(f + x)) {
-            if (!cargoField(name(get<uint32_t>(f + fName))) && hits == 0 && f != first) break;
-            hits++;
-        }
-        if (hits > best) { best = hits; fNext = x; }
-    }
-    logf("layout: super+%x childprops+%x name+%x next+%x walks %d fields", oSuper, oChildProps, fName, fNext, best);
-    if (best < 10 && verbose) hexdump("FField", first, 0x60);
+    logf("layout: super+%x childprops+%x name+%x next+%x, %d of 14 known MTCargo fields", oSuper, oChildProps, fName, fNext, best);
+    if (best < 10 && verbose) hexdump("FField", get<uintptr_t>(cargoCls + oChildProps), 0x60);
     return best >= 10;
 }
 static std::unordered_map<std::string, uintptr_t> fields(uintptr_t cls) {
@@ -576,6 +579,10 @@ static void* g_watchCtx[4096];
 static uint32_t g_watchIdx[4096];
 static uint32_t g_watchNum[4096];
 static volatile LONG g_watchCount = 0;
+// One bit per (FName index & 0xFFFF) of a watched function: ProcessEvent runs tens of thousands of times a second and
+// the watch loop (71 entries, 2026-11-24) cost ~6% of the game thread; a clear bit skips it with one test.
+static volatile uint64_t g_watchBits[65536 / 64];
+static inline bool watchMaybe(uint32_t idx) { return (g_watchBits[(idx & 0xFFFF) >> 6] >> (idx & 63)) & 1; }
 
 // The FName of a UFunction, found through the object table: a UFunction's class
 // is /Script/CoreUObject.Function, and the function's own name is the pool
@@ -594,60 +601,80 @@ static bool funcFName(const char* nm, uint32_t* idx, uint32_t* num) {
     return false;
 }
 
-static void __fastcall hookPE(uintptr_t self, uintptr_t func, void* parms, uintptr_t r9) {
-    // Not while queued work is already running: a plugin's work calls ProcessEvent itself (making
-    // a widget, say), and draining here would run the next queued call inside the current one --
-    // the same plugin's tick re-entered under its own lock, which threw and took the game down.
-    static bool draining;
-    // 2026-11-12, crash hunt: draining inside ANY ProcessEvent ran the plugins' component and widget work in the middle
-    // of whatever the engine was doing then (an EndPlay, an overlap, a Slate paint), adding or removing entries of lists
-    // the engine was walking. Now it waits for an actor's ReceiveTick, the normal place for such work; if no ReceiveTick
-    // came in the last 100 ms (main menu, loading) it drains anywhere, as before.
-    static ULONGLONG lastTick;
-    if (g_queued && GetCurrentThreadId() == g_gameThread) {
-        bool atTick = g_tickIdx && get<uint32_t>(func + oName) == g_tickIdx;
-        ULONGLONG nowMs = GetTickCount64();
-        if (atTick) lastTick = nowMs;
-        if (!atTick && nowMs - lastTick < 100) goto watch;
-    }
-    if (!draining && g_queued && GetCurrentThreadId() == g_gameThread && InterlockedExchange(&g_queued, 0)) {
-        // The game is closing: no plugin work runs any more (2026-11-17: the game hung on
-        // "stopping" -- a plugin's tick ran inside the teardown and waited for a lock one of its
-        // own threads held while it was inside the engine). The queue is emptied, not run.
-        if (InterlockedCompareExchange(&g_stopping, 0, 0)) {
-            std::vector<std::pair<MtGameThreadFn, void*>> drop;
-            EnterCriticalSection(&g_queueLock); drop.swap(g_queue); LeaveCriticalSection(&g_queueLock);
-            goto watch;
-        }
-        draining = true;
-        std::vector<std::pair<MtGameThreadFn, void*>> work;
-        EnterCriticalSection(&g_queueLock); work.swap(g_queue); LeaveCriticalSection(&g_queueLock);
-        // Each plugin's game-thread work is timed, so a stall in the log names the plugin that
-        // caused it -- or, when no plugin is named, it was the game's own (GC, streaming).
-        static LARGE_INTEGER hz;
-        if (!hz.QuadPart) QueryPerformanceFrequency(&hz);
-        for (auto& w : work) {
-            LARGE_INTEGER a, b;
-            QueryPerformanceCounter(&a);
-            w.first(w.second);
-            QueryPerformanceCounter(&b);
-            double ms = (b.QuadPart - a.QuadPart) * 1000.0 / hz.QuadPart;
-            if (ms > 8) {
-                HMODULE m = nullptr;
-                char file[MAX_PATH] = "?";
-                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)w.first, &m))
-                    GetModuleFileNameA(m, file, MAX_PATH);
-                const char* base = strrchr(file, '\\');
-                logf("slow game-thread work: %s took %.1f ms", base ? base + 1 : file, ms);
-            }
-        }
-        draining = false;
-    }
-watch:
-    // The game is closing: a watched function must not run a plugin's code either.
+// Plugin work, queued from the plugins' threads, run on the game thread.
+//
+// Not while queued work is already running: a plugin's work calls ProcessEvent itself (making a widget, say), and
+// draining there would run the next queued call inside the current one -- the same plugin's tick re-entered under its
+// own lock, which threw and took the game down.
+static bool g_draining;
+static HHOOK g_pumpHook;
+static ULONGLONG g_pumpAsked;     // when the pump was asked to run the queue; 0: not asked
+static bool g_noPump;             // a dedicated server that never pumps: work runs at the next call, as before 12-22
+static const UINT kPumpMsg = WM_APP + 0x4D54;
+static bool gameWindowUp();
+
+static void drainQueue() {
+    if (g_draining || !InterlockedExchange(&g_queued, 0)) return;
+    std::vector<std::pair<MtGameThreadFn, void*>> work;
+    EnterCriticalSection(&g_queueLock); work.swap(g_queue); LeaveCriticalSection(&g_queueLock);
+    // The game is closing: no plugin work runs any more (2026-11-17: the game hung on "stopping" -- a plugin's tick ran
+    // inside the teardown and waited for a lock one of its own threads held while it was inside the engine).
     if (InterlockedCompareExchange(&g_stopping, 0, 0)) return;
+    g_draining = true;
+    // Each plugin's game-thread work is timed, so a stall in the log names the plugin that
+    // caused it -- or, when no plugin is named, it was the game's own (GC, streaming).
+    static LARGE_INTEGER hz;
+    if (!hz.QuadPart) QueryPerformanceFrequency(&hz);
+    for (auto& w : work) {
+        LARGE_INTEGER a, b;
+        QueryPerformanceCounter(&a);
+        w.first(w.second);
+        QueryPerformanceCounter(&b);
+        double ms = (b.QuadPart - a.QuadPart) * 1000.0 / hz.QuadPart;
+        if (ms > 8) {
+            HMODULE m = nullptr;
+            char file[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)w.first, &m))
+                GetModuleFileNameA(m, file, MAX_PATH);
+            const char* base = strrchr(file, '\\');
+            logf("slow game-thread work: %s took %.1f ms", base ? base + 1 : file, ms);
+        }
+    }
+    g_draining = false;
+}
+
+// The game's message pump: once a frame, between the engine's own work, never inside a map load or a teardown.
+static LRESULT CALLBACK onPump(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION && w == PM_REMOVE && ((MSG*)l)->message == kPumpMsg) {
+        g_pumpAsked = 0;
+        drainQueue();
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
+static void __fastcall hookPE(uintptr_t self, uintptr_t func, void* parms, uintptr_t r9) {
+    // Work runs at an actor's ReceiveTick, the normal place for it. Draining inside ANY ProcessEvent (until 11-12) ran
+    // the plugins' component and widget work in the middle of whatever the engine was doing (an EndPlay, an overlap, a
+    // Slate paint), and until 12-22 it still did whenever no ReceiveTick came -- on 0.7.21 that is always. So the
+    // message pump runs it, once a frame. Asked for at every call, not after a wait: a wait of 100 ms made every
+    // plugin tick 9 times a second (the slow wheels, 12-22).
+    if (g_queued && !g_draining && GetCurrentThreadId() == g_gameThread) {
+        ULONGLONG nowMs = GetTickCount64();
+        if (g_noPump || (g_tickIdx && get<uint32_t>(func + oName) == g_tickIdx)) drainQueue();
+        else if (!g_pumpAsked) {
+            if (!g_pumpHook) g_pumpHook = SetWindowsHookExW(WH_GETMESSAGE, onPump, nullptr, g_gameThread);
+            if (g_pumpHook && PostThreadMessageW(g_gameThread, kPumpMsg, 0, 0)) g_pumpAsked = nowMs;
+            else drainQueue();
+        } else if (nowMs - g_pumpAsked > 5000) {  // unanswered: ask again, or stop asking where nothing pumps
+            g_pumpAsked = 0;
+            if (!gameWindowUp()) { g_noPump = true; logf("no message pump here: plugin work runs inside the game's calls"); drainQueue(); }
+        }
+    }
+    // The game is closing: a watched function must not run a plugin's code either. The game's own call still runs
+    // (until 12-22 it was dropped too, unnoticed because the closing had never been noticed).
+    if (InterlockedCompareExchange(&g_stopping, 0, 0)) { g_pe(self, func, parms, r9); return; }
     LONG n = g_watchCount;
-    if (n > 0) {
+    if (n > 0 && watchMaybe(get<uint32_t>(func + oName))) {
         uint32_t idx = get<uint32_t>(func + oName), num = get<uint32_t>(func + oName + 4);
         for (LONG i = 0; i < n; i++)
             if (g_watchIdx[i] == idx && g_watchNum[i] == num) {
@@ -814,7 +841,20 @@ static void learnItemFlags() {
         logf("object flags at +%d: %d of %d native classes rooted, %d of %d garbage", off, hits, classes, garbage, seen);
         if (classes > 200 && hits * 10 >= classes * 9 && garbage * 20 < seen) { g_itemFlags = off; break; }
     }
-    logf(g_itemFlags >= 0 ? "object flags learnt (+%d): destroyed objects hidden, keep() on" : "object flags NOT learnt (%d): no hiding, keep() off", g_itemFlags);
+    logf(g_itemFlags >= 0 ? "object flags learnt (+%d): destroyed and unreachable objects hidden" : "object flags NOT learnt (%d): no hiding", g_itemFlags);
+}
+
+typedef bool(__fastcall* SetRootFlagsFn)(uintptr_t item, int flags);
+static SetRootFlagsFn g_setRootFlags;  // FUObjectItem::SetRootFlags (keep_root.h), 0 = keep() off
+static void findKeep() {
+    if (g_itemFlags != keeproot::kItemFlags) { logf("keep() off: the object flags are at %d, not +%d", g_itemFlags, keeproot::kItemFlags); return; }
+    Range t = section(".text");
+    if (!t.lo) { logf("keep() off: no .text"); return; }
+    keeproot::Found f = keeproot::findSetRootFlags((const uint8_t*)t.lo, t.hi - t.lo);
+    if (!f.fn) { logf("keep() off: SetRootFlags not recognised (%d matches, %d AddToRoot callers) -- nothing is rooted", f.matches, f.callers); return; }
+    g_setRootFlags = (SetRootFlagsFn)f.fn;
+    logf("keep() on: the engine's SetRootFlags at exe+%llx (%d AddToRoot callers)",
+         (unsigned long long)((uintptr_t)f.fn - (uintptr_t)GetModuleHandleW(nullptr)), f.callers);
 }
 
 // The game is on its way out -- the world is gone and no new one comes.
@@ -826,30 +866,49 @@ static void learnItemFlags() {
 //
 // The user, 2026-11-17: "whenever I'm closing the game it gets stuck on stopping -- it is
 // definitely the plugins".
+static bool gameWindowUp() {  // any visible window of the game's own; a dedicated server has none
+    struct F { static BOOL CALLBACK cb(HWND w, LPARAM out) {
+        DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+        wchar_t cls[64] = L""; GetClassNameW(w, cls, 64);
+        if (pid != GetCurrentProcessId() || wcscmp(cls, L"UnrealWindow") || !IsWindowVisible(w)) return TRUE;
+        *(bool*)out = true; return FALSE; } };
+    bool up = false;
+    EnumWindows(F::cb, (LPARAM)&up);
+    return up;
+}
+
 static DWORD WINAPI watchWorld(LPVOID) {
-    uintptr_t worldCls = 0;
-    for (int i = 0, n = numObjects(); i < n; i++) {
-        uintptr_t o = object(i);
-        if (o && objName(get<uintptr_t>(o + oClass)) == "World" && objName(get<uintptr_t>(o + oOuter)) == "/Script/Engine") { worldCls = o; break; }
-    }
+    WaitForSingleObject(g_engineReady, INFINITE);  // before it there is no object table: this gave up at every start until 12-22
+    uintptr_t worldCls = findObject("Class", "World", "/Script/Engine");
     if (!worldCls) { logf("no world class: the exit is not watched"); return 0; }
     int held = 0;              // seconds the world has been gone
     uintptr_t world = 0;
     int worldIdx = -1;
+    bool sawWindow = false;
+    int noWindow = 0;
     for (;;) {
         Sleep(1000);
         if (InterlockedCompareExchange(&g_stopping, 0, 0)) return 0;
+        // the window goes first, seconds before the world: 12-22 the process ended before the world's five seconds were up
+        if (gameWindowUp()) { sawWindow = true; noWindow = 0; }
+        else if (sawWindow && ++noWindow >= 2) {
+            InterlockedExchange(&g_stopping, 1);
+            logf("the game window closed: the game is closing, the plugins stop");
+            return 0;
+        }
         // the world we are in, if it is still there
-        if (world && worldIdx >= 0 && object(worldIdx) == world) { held = 0; continue; }
+        // only destroyed ones hidden here: a world waiting for a travel's purge must not start the exit countdown
+        if (world && worldIdx >= 0 && object(worldIdx, kGarbage) == world) { held = 0; continue; }
         // look for a world: a new one means a map travel, none means the exit
         uintptr_t found = 0; int foundIdx = -1;
         for (int i = 0, n = numObjects(); i < n; i++) {
-            uintptr_t o = object(i);
+            uintptr_t o = object(i, kGarbage);
             if (!o) continue;
             if (get<uintptr_t>(o + oClass) != worldCls) continue;
             if (get<uint32_t>(o + oFlags) & 0x10) continue;   // the class default object
             found = o; foundIdx = i; break;
         }
+        if (found && held) logf("no world for %d s, then a new one: a map change", held);
         if (found) { world = found; worldIdx = foundIdx; held = 0; continue; }
         if (++held >= 5) {
             InterlockedExchange(&g_stopping, 1);
@@ -871,10 +930,12 @@ static DWORD WINAPI discover(LPVOID) {
     // The class exists before its fields are linked; wait for them (up to ~5 min).
     for (int tries = 0; !learnLayout(cargo, actor, tries == 150); tries++) {
         if (tries == 150) { logf("FAILED: UStruct/FField layout not recognised -- plugins get no engine"); return 0; }
+        if (tries == 5) logf("layout: MTCargo found but its properties are not recognised yet -- still trying");
         oSuper = oChildProps = fNext = fName = -1;
         Sleep(2000);
     }
     learnItemFlags();
+    findKeep();
     g_tickIdx = nameIndexOf("ReceiveTick");
     logf("safe point for plugin work: ReceiveTick (name %u)", g_tickIdx);
     auto m = fields(cargo);
@@ -935,7 +996,11 @@ static DWORD WINAPI discover(LPVOID) {
                     live++;
                     now[get<uintptr_t>(o + oClass)]++;
                 }
-                logf("memory: %d objects in the table, %d live, %u handles open", n, live, handles);
+                // the process's own RAM too: a leak outside UObjects (plugin buffers, audio) shows only here
+                PROCESS_MEMORY_COUNTERS_EX pm = {sizeof pm};
+                K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
+                logf("memory: %d objects in the table, %d live, %u handles open, %.2f GB private", n, live, handles,
+                     pm.PrivateUsage / 1073741824.0);
                 std::vector<std::pair<int, uintptr_t>> diff;
                 for (auto& [cls, c] : now) {
                     auto it = prevLive.find(cls);
@@ -1023,14 +1088,15 @@ static int apiPatch(uintptr_t addr, const void* bytes, int len) {
   static int apiNum() { return numObjects(); }
   static uintptr_t apiObject(int i) { return object(i); }
   // An asset a plugin loaded and hands to engine components: nothing in the engine references it, so a GC would free
-  // it under them. Rooted for the rest of the session (the AddToRoot flag). 1 = done.
+  // it under them. Rooted for the rest of the session by the engine's own SetRootFlags (keep_root.h). 1 = done.
+  // Game thread only: off it, a purge could free the item between the check and the call.
   static int apiKeep(uintptr_t o) {
-      if (g_itemFlags < 0 || !o) return 0;
+      if (!g_setRootFlags || !o || GetCurrentThreadId() != g_gameThread) return 0;
       int i = get<int>(o + oIndex, -1);
-      uintptr_t it = i >= 0 ? itemOf(i) : 0;
-      if (!it || get<uintptr_t>(it) != o) return 0;
-      _InterlockedOr((volatile long*)(it + g_itemFlags), kRootSet);
-      return 1;
+      if (i < 0 || i >= numObjects() || object(i) != o) return 0;  // gone, garbage, or waiting for the purge
+      uintptr_t it = itemOf(i);
+      g_setRootFlags(it, kRootSet);
+      return (get<int>(it + g_itemFlags) & kRootSet) != 0;
   }
   // The game is on its way out. A plugin's own thread watches this and ends itself.
   static int apiStopping() { return InterlockedCompareExchange(&g_stopping, 0, 0) != 0; }
@@ -1097,18 +1163,43 @@ static int apiRun(MtGameThreadFn fn, void* ctx) {
 //
 // The game's OWN calls are not guarded: they go through the hook, which calls the engine directly.
 static volatile LONG pluginCallFaulted = 0;
+// Names read through the guarded get(): the object may be gone. Its own function, so apiPE can hold __try.
+static void logFaultedCall(uintptr_t obj, uintptr_t func) {
+    logf("a plugin's engine call faulted: %s on %s (class %s) -- the call is skipped", objName(func).c_str(), objName(obj).c_str(),
+         objName(get<uintptr_t>(obj + oClass)).c_str());
+}
+// A function of one class called on an object of another reads and writes past that object's end, mostly
+// without faulting: that was the purple screen (SceneComponent.SetVisibility on an ActorComponent, 2026-12-22).
+// Logged, not blocked. Each (function, class) pair is looked at once; a lost race only looks again.
+static bool wrongClass(uintptr_t cls, uintptr_t owner) {
+    if (!cls || !owner || oSuper < 0 || isA(cls, owner)) return false;
+    for (int i = 0; i < 32 && owner; i++, owner = get<uintptr_t>(owner + oSuper))
+        if (objName(owner) == "Interface") return false;  // the object implements it, it does not derive from it
+    return true;
+}
+static void checkCall(uintptr_t obj, uintptr_t func) {
+    static volatile LONG64 seen[4096];
+    static volatile LONG told = 0;
+    uintptr_t cls = get<uintptr_t>(obj + oClass);
+    LONG64 key = (LONG64)(func * 31 + cls);
+    volatile LONG64& slot = seen[((uint64_t)key * 0x9E3779B97F4A7C15ull) >> 52];
+    if (slot == key) return;
+    slot = key;
+    uintptr_t owner = get<uintptr_t>(func + oOuter);
+    if (wrongClass(cls, owner) && InterlockedIncrement(&told) <= 32)
+        logf("a plugin calls %s.%s on %s, which is a %s", objName(owner).c_str(), objName(func).c_str(), objName(obj).c_str(), objName(cls).c_str());
+}
 static void apiPE(uintptr_t obj, uintptr_t func, void* parms) {
     // The game is on its way out: nothing of a plugin's touches the engine any more (2026-11-17:
     // the game hung on "stopping" -- a plugin's tick ran inside the teardown and waited for a lock
     // one of its own threads held while it was inside the engine).
     if (InterlockedCompareExchange(&g_stopping, 0, 0)) return;
     if (!g_pe || !func) return;
+    checkCall(obj, func);
     __try {
         g_pe(obj, func, parms, 0);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // The engine faulted on an object that was already gone. Say so once, so the log names it.
-        if (!InterlockedExchange(&pluginCallFaulted, 1))
-            logf("a plugin's engine call faulted (the object was gone): obj %p func %p -- the call is skipped", (void*)obj, (void*)func);
+        if (InterlockedIncrement(&pluginCallFaulted) <= 8) logFaultedCall(obj, func);  // the first few say which call it is
     }
 }
 static int apiHooked() { return g_pe != nullptr; }
@@ -1132,6 +1223,7 @@ static int apiWatch(const char* const* names, int count, MtPeHookFn fn, void* ct
         bool full = !dup && n >= 4096;
         if (!dup && !full) {
             g_watchIdx[n] = idx; g_watchNum[n] = num; g_watchFn[n] = fn; g_watchCtx[n] = ctx;
+            InterlockedOr64((volatile LONG64*)&g_watchBits[(idx & 0xFFFF) >> 6], 1ll << (idx & 63));  // before the count publishes it
             InterlockedExchange(&g_watchCount, n + 1);   // publishes the entry
         }
         LeaveCriticalSection(&g_watchLock);
@@ -1177,7 +1269,7 @@ static DWORD WINAPI loadPlugins(LPVOID) {
         std::wstring who = f.substr(0, f.size() - 4);  // mt_plugin_EcuTuning.dll -> EcuTuning
         if (_wcsnicmp(who.c_str(), L"mt_plugin_", 10) == 0) who = who.substr(10);
         p->log = logsOn() && pluginLogs(who) ? _wfopen(logFile(who).c_str(), L"w") : nullptr;
-        p->api = { MT_API_VERSION, sizeof(MtApi), apiLog, apiWait, &g_layout, apiRead, apiWrite, apiName, apiFname,
+        p->api = { MT_KEEP_ROOTS_VERSION, sizeof(MtApi), apiLog, apiWait, &g_layout, apiRead, apiWrite, apiName, apiFname,
                      apiNum, apiObject, apiFind, apiIsA, apiField, apiFieldOffset, apiRun, apiPE, apiHooked, p, apiWatch, apiNameIndex, apiPatch, apiModuleBase, apiIniSet, apiIniGet, apiPoolNames, apiKeep, apiStopping };
         int rc = init(&p->api);
         logf("plugin %s: PluginInit -> %d", nm.c_str(), rc);
@@ -1243,7 +1335,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD why, LPVOID) {
         // The loader owns the ini files the plugins write, so two plugins that
         // set different keys of the same file cannot overwrite each other.
         g_ini.init(exeDir(), iniLog);
-        logf("Motor Town plugin loader, api v%d", MT_API_VERSION);
+        logf("Motor Town plugin loader, api v%d", MT_KEEP_ROOTS_VERSION);
         unlockCheatCvars();  // before any thread: the engine registers its console variables as it starts
         // Both run once DllMain returns and the loader lock is free.
         CloseHandle(CreateThread(nullptr, 0, discover, nullptr, 0, nullptr));
