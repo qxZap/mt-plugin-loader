@@ -652,6 +652,31 @@ static LRESULT CALLBACK onPump(int code, WPARAM w, LPARAM l) {
     return CallNextHookEx(nullptr, code, w, l);
 }
 
+// A watched function: true when a watcher blocked the call. `from` is where the call came from: the native code a detour
+// would have to target.
+static __forceinline bool watchersBlock(uintptr_t self, uintptr_t func, void* parms, void* from) {
+    LONG n = g_watchCount;
+    if (n <= 0 || !watchMaybe(get<uint32_t>(func + oName))) return false;
+    uint32_t idx = get<uint32_t>(func + oName), num = get<uint32_t>(func + oName + 4);
+    for (LONG i = 0; i < n; i++)
+        if (g_watchIdx[i] == idx && g_watchNum[i] == num) {
+            // Once a watcher, and only with a log: name() allocates, and this is the game thread.
+            static bool said[4096];
+            if (g_log && !said[i]) { said[i] = true; logf("watch fire: %s from %p", name(idx).c_str(), from); }
+            if (g_watchFn[i](self, func, parms, g_watchCtx[i])) return true;
+        }
+    return false;
+}
+
+// Actors have their own ProcessEvent on 0.7.21, which calls the engine's directly: hookPE never sees them, so nothing a
+// player controller sends or receives reached a watcher (2026-12-23, the island's cells were reported on a join after
+// all). Watchers only: queued work stays at the message pump.
+static ProcessEventFn g_peActor;
+static void __fastcall hookActorPE(uintptr_t self, uintptr_t func, void* parms, uintptr_t r9) {
+    if (!InterlockedCompareExchange(&g_stopping, 0, 0) && watchersBlock(self, func, parms, _ReturnAddress())) return;
+    g_peActor(self, func, parms, r9);
+}
+
 static void __fastcall hookPE(uintptr_t self, uintptr_t func, void* parms, uintptr_t r9) {
     // Work runs at an actor's ReceiveTick, the normal place for it. Draining inside ANY ProcessEvent (until 11-12) ran
     // the plugins' component and widget work in the middle of whatever the engine was doing (an EndPlay, an overlap, a
@@ -673,44 +698,42 @@ static void __fastcall hookPE(uintptr_t self, uintptr_t func, void* parms, uintp
     // The game is closing: a watched function must not run a plugin's code either. The game's own call still runs
     // (until 12-22 it was dropped too, unnoticed because the closing had never been noticed).
     if (InterlockedCompareExchange(&g_stopping, 0, 0)) { g_pe(self, func, parms, r9); return; }
-    LONG n = g_watchCount;
-    if (n > 0 && watchMaybe(get<uint32_t>(func + oName))) {
-        uint32_t idx = get<uint32_t>(func + oName), num = get<uint32_t>(func + oName + 4);
-        for (LONG i = 0; i < n; i++)
-            if (g_watchIdx[i] == idx && g_watchNum[i] == num) {
-                // Where the call came from: the return address of THIS function is
-                // the address the caller will resume at, i.e. inside the native
-                // code that called ProcessEvent. That is the address a detour
-                // would have to target.
-                // Once a watcher, and only with a log: name() allocates, and this is the game thread.
-                static bool said[4096];
-                if (g_log && !said[i]) { said[i] = true; logf("watch fire: %s from %p", name(idx).c_str(), (void*)_ReturnAddress()); }
-                if (g_watchFn[i](self, func, parms, g_watchCtx[i]))
-                    return;  // a watcher blocked the call: do not run the original
-            }
-    }
+    if (watchersBlock(self, func, parms, _ReturnAddress())) return;
     g_pe(self, func, parms, r9);
 }
 
 // Swap every vtable slot in .rdata that points at ProcessEvent: classes that do not
 // override it all share the one function, so the game thread hits the hook each frame.
+static int swapSlots(ProcessEventFn from, ProcessEventFn to) {
+    Range r = section(".rdata");
+    int n = 0;
+    for (uintptr_t a = r.lo; a + 8 <= r.hi; a += 8) {
+        if (get<uintptr_t>(a) != (uintptr_t)from) continue;
+        DWORD old;
+        if (!VirtualProtect((void*)a, 8, PAGE_READWRITE, &old)) continue;
+        *(uintptr_t*)a = (uintptr_t)to;
+        VirtualProtect((void*)a, 8, old, &old);
+        n++;
+    }
+    return n;
+}
 static int installHook(uintptr_t anyObject) {
     g_peIndex = findProcessEvent(anyObject);
     if (g_peIndex < 0) return 0;
     ProcessEventFn pe = (ProcessEventFn)get<uintptr_t>(get<uintptr_t>(anyObject) + 8ull * g_peIndex);
     if (pe == (ProcessEventFn)&hookPE) return 0;
     g_pe = pe;
-    Range r = section(".rdata");
-    int n = 0;
-    for (uintptr_t a = r.lo; a + 8 <= r.hi; a += 8) {
-        if (get<uintptr_t>(a) != (uintptr_t)g_pe) continue;
-        DWORD old;
-        if (!VirtualProtect((void*)a, 8, PAGE_READWRITE, &old)) continue;
-        *(uintptr_t*)a = (uintptr_t)&hookPE;
-        VirtualProtect((void*)a, 8, old, &old);
-        n++;
-    }
-    return n;
+    return swapSlots(pe, &hookPE);
+}
+// After installHook. 0: actors share the engine's ProcessEvent, which is hooked already.
+static int installActorHook() {
+    uintptr_t actor = findObject("Actor", "Default__Actor", "/Script/Engine");
+    if (g_peIndex < 0 || !actor) return -1;
+    ProcessEventFn pe = (ProcessEventFn)get<uintptr_t>(get<uintptr_t>(actor) + 8ull * g_peIndex);
+    if (pe == &hookPE || pe == &hookActorPE) return 0;
+    if (!inText((uintptr_t)pe)) return -1;
+    g_peActor = pe;
+    return swapSlots(pe, &hookActorPE);
 }
 
   // ---- console variables, exported next to the mappings ----
@@ -972,6 +995,8 @@ static DWORD WINAPI discover(LPVOID) {
           int slots = installHook(cargo);
           logf("ProcessEvent: vtable index %d, %d slots hooked -- game-thread work %s",
                g_peIndex, slots, slots ? "runs" : "DISABLED");
+          int actors = installActorHook();
+          logf("ProcessEvent of actors: %d slots hooked%s", actors, actors < 0 ? " -- NOT FOUND, player calls go unseen" : actors ? "" : " (shared)");
       }
 
     // The memory watch: the live object count and the open handles, every 10 s. A leak that grows the object count is
